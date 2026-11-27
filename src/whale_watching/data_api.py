@@ -4,8 +4,18 @@ Fetches whale data from Polymarket's public Data API
 """
 import aiohttp
 import asyncio
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Tuple
 from loguru import logger as log
+
+# data-api v2 /trades snake_case keys -> v1 camelCase names used by wallet_forensics
+V2_TRADE_KEYS = {
+    "proxy_wallet": "proxyWallet",
+    "token_id": "asset",
+    "condition_id": "conditionId",
+    "event_slug": "eventSlug",
+    "outcome_index": "outcomeIndex",
+    "transaction_hash": "transactionHash",
+}
 
 
 class PolymarketDataAPI:
@@ -129,6 +139,92 @@ class PolymarketDataAPI:
             log.error(f"Error fetching trades for {address}: {e}")
             return []
     
+    async def get_user_trades_page(
+        self,
+        address: str,
+        limit: int = 500,
+        cursor: Optional[str] = None,
+        taker_only: bool = False,
+        retries: int = 4,
+    ) -> Optional[Tuple[List[Dict], Optional[str]]]:
+        """One page of /v2/trades with cursor pagination and explicit takerOnly.
+
+        `takerOnly` defaults to TRUE on the server side (verified: omitting it
+        returns the same rows as takerOnly=true). For a maker strategy that default
+        hides most of the wallet's fills, so callers analysing behaviour must pass
+        False.
+
+        Pass `cursor=None` for the first page, then the `next_cursor` returned by
+        the previous call. `offset` is not accepted by v2 (HTTP 400).
+
+        Returns `(rows, next_cursor)`: rows may be empty (end of history) and
+        next_cursor is None when there are no more pages. Returns None on a hard
+        error, so the caller can stop paginating.
+        """
+        # v1 /trades returns 410 since data-api v2: path is /v2/trades, pagination is
+        # cursor-only (offset -> 400), rows come wrapped in {"data", "pagination"} with
+        # snake_case keys. Keys are mapped back to v1 names so callers stay unchanged.
+        await self._ensure_session()
+        url = f"{self.BASE_URL}/v2/trades"
+        params = {
+            "user": address,
+            "limit": limit,
+            "takerOnly": "true" if taker_only else "false",
+        }
+        if cursor:
+            params["cursor"] = cursor
+        offset = cursor or "start"  # for log messages only
+        delay = 1.0
+        for attempt in range(retries):
+            try:
+                async with self.session.get(url, params=params) as response:
+                    if response.status == 200:
+                        data = await response.json()
+                        rows = data.get("data") if isinstance(data, dict) else None
+                        if not isinstance(rows, list):
+                            return None
+                        rows = [{V2_TRADE_KEYS.get(k, k): v for k, v in r.items()} for r in rows]
+                        pag = data.get("pagination") or {}
+                        nxt = pag.get("next_cursor") if pag.get("has_more") else None
+                        return rows, nxt
+                    if response.status == 429 or response.status >= 500:
+                        log.warning(f"/trades {response.status} at offset={offset}, retry in {delay:.0f}s")
+                        await asyncio.sleep(delay)
+                        delay *= 2
+                        continue
+                    body = (await response.text())[:200]
+                    log.warning(f"/trades {response.status} at offset={offset}: {body}")
+                    return None
+            except Exception as e:
+                log.warning(f"/trades error at offset={offset}: {e}; retry in {delay:.0f}s")
+                await asyncio.sleep(delay)
+                delay *= 2
+        return None
+
+    async def resolve_username(self, username: str) -> Optional[str]:
+        """Best-effort username -> proxyWallet via gamma public-search.
+
+        The endpoint shape is not formally documented as stable; if this returns
+        None, copy the 0x address from the profile page and pass it directly.
+        """
+        await self._ensure_session()
+        url = "https://gamma-api.polymarket.com/public-search"
+        params = {"q": username, "search_profiles": "true"}
+        try:
+            async with self.session.get(url, params=params) as response:
+                if response.status != 200:
+                    return None
+                data = await response.json()
+        except Exception as e:
+            log.warning(f"public-search error: {e}")
+            return None
+        target = username.lstrip("@").lower()
+        for p in (data or {}).get("profiles") or []:
+            names = {str(p.get(k) or "").lower() for k in ("name", "pseudonym", "username")}
+            if target in names and p.get("proxyWallet"):
+                return str(p["proxyWallet"]).lower()
+        return None
+
     async def get_user_stats(self, address: str) -> Optional[Dict]:
         """
         Get statistics for a specific user
